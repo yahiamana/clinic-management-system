@@ -11,6 +11,7 @@ A REST API for running a medical clinic, built with Spring Boot. Patients sign u
 - [Authentication and roles](#authentication-and-roles)
 - [API reference](#api-reference)
 - [Business rules](#business-rules)
+- [Architecture and data model](#architecture-and-data-model)
 - [Quick walkthrough](#quick-walkthrough)
 - [Project structure](#project-structure)
 - [Current status and known gaps](#current-status-and-known-gaps)
@@ -268,6 +269,230 @@ Each prescription item has `medicationName`, `strength`, `dosage`, `route`, `fre
 - Passwords are 8 to 72 characters and stored as BCrypt hashes.
 - Only accounts with status `ACTIVE` can authenticate.
 
+## Architecture and data model
+
+The diagrams below are written in [Mermaid](https://mermaid.js.org/) and render automatically on GitHub.
+
+### System architecture
+
+The app is a classic layered Spring Boot service. Every request passes through the JWT filter and the security rules before it reaches a controller. Controllers stay thin, services hold the business rules, and repositories talk to PostgreSQL through Hibernate.
+
+```mermaid
+flowchart LR
+    Client["Client<br/>(web, mobile, Postman)"]
+
+    subgraph App["Spring Boot application"]
+        direction TB
+        Filter["JwtAuthFilter<br/>reads the Bearer token"]
+        Sec["SecurityConfig<br/>URL role rules + @PreAuthorize"]
+        Ctrl["Controllers<br/>REST endpoints + DTO validation"]
+        Svc["Services<br/>business rules + ownership checks"]
+        Repo["Repositories<br/>Spring Data JPA"]
+        Filter --> Sec --> Ctrl --> Svc --> Repo
+    end
+
+    DB[("PostgreSQL")]
+
+    Client -- "HTTP + JSON" --> Filter
+    Repo -- "Hibernate / JDBC" --> DB
+```
+
+### Authentication flow
+
+The token only carries the user's email and expiry. On every request the filter reloads the user from the database, so a role change or a suspended account takes effect immediately, without waiting for the token to expire.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor C as Client
+    participant AS as AuthService
+    participant J as JwtService
+    participant F as JwtAuthFilter
+    participant U as CustomUserDetailsService
+    participant DB as PostgreSQL
+
+    C->>AS: POST /auth/login (email, password)
+    AS->>DB: load user, check BCrypt password
+    AS->>J: generateToken(user)
+    J-->>AS: signed JWT (subject = email)
+    AS-->>C: accessToken
+
+    C->>F: any request + Authorization: Bearer token
+    F->>J: verify signature and expiry
+    F->>U: loadUserByUsername(email)
+    U->>DB: find user by email
+    DB-->>F: user (role, account status)
+    Note over F: continues only if the account is ACTIVE and the token is valid
+    F-->>C: request proceeds to the controller (401 if not authenticated, 403 if the role is not allowed)
+```
+
+### Data model
+
+```mermaid
+erDiagram
+    USERS ||--o| PATIENT : "has profile"
+    USERS ||--o| DOCTOR : "has profile"
+    DEPARTMENT ||--o{ DOCTOR : "groups"
+    DOCTOR ||--o{ DOCTOR_SCHEDULE : "works"
+    DOCTOR ||--o{ DOCTOR_TIME_OFF : "takes"
+    PATIENT ||--o{ APPOINTMENT : "books"
+    DOCTOR ||--o{ APPOINTMENT : "attends"
+    APPOINTMENT ||--o| MEDICAL_RECORD : "documented by"
+    MEDICAL_RECORD ||--o| PRESCRIPTION : "results in"
+    PRESCRIPTION ||--|{ PRESCRIPTION_ITEM : "contains"
+
+    USERS {
+        uuid id PK
+        string full_name
+        string email UK
+        string password "BCrypt hash"
+        string phone UK
+        string role "ADMIN, DOCTOR, PATIENT"
+        string account_status "ACTIVE, INVITED, SUSPENDED, DEACTIVATED"
+    }
+
+    PATIENT {
+        uuid id PK
+        uuid user_id FK, UK
+        date date_of_birth
+        string gender
+    }
+
+    DEPARTMENT {
+        uuid id PK
+        string name
+        string slug
+        string description
+        boolean is_active
+    }
+
+    DOCTOR {
+        uuid id PK
+        uuid user_id FK, UK
+        uuid department_id FK
+        string license_number UK
+        int experience_year
+        string bio
+    }
+
+    DOCTOR_SCHEDULE {
+        uuid id PK
+        uuid doctor_id FK
+        string day_of_week "SATURDAY to FRIDAY"
+        time start_time
+        time end_time
+        int slot_duration_minutes "5 to 240"
+        boolean is_active
+    }
+
+    DOCTOR_TIME_OFF {
+        uuid id PK
+        uuid doctor_id FK
+        datetime start_time
+        datetime end_time "must be after start_time"
+        string reason
+    }
+
+    APPOINTMENT {
+        uuid id PK
+        uuid patient_id FK
+        uuid doctor_id FK
+        datetime start_time
+        datetime end_time
+        string status "see lifecycle below"
+        string reason
+        string rejection_reason
+        string cancellation_reason
+    }
+
+    MEDICAL_RECORD {
+        uuid id PK
+        uuid appointment_id FK, UK
+        string chief_complaint
+        string symptoms
+        string clinical_observation
+        string diagnosis
+        string clinical_nots "column name as defined in the entity"
+        string treatment_plan
+    }
+
+    PRESCRIPTION {
+        uuid id PK
+        uuid medical_record_id FK
+        string status "DRAFT, ISSUED, VOIDED"
+        datetime issued_at
+    }
+
+    PRESCRIPTION_ITEM {
+        uuid id PK
+        uuid prescription_id FK
+        string medication_name
+        string strength
+        string dosage
+        string route
+        string frequency
+        string duration
+        int quantity
+        string instructions
+    }
+```
+
+Notes on the model:
+
+- `created_at` and `updated_at` audit columns exist on most tables and are left out of the diagram for readability. They are set automatically by JPA lifecycle callbacks.
+- Every primary key is a UUID generated by Hibernate.
+- A user has exactly one role. `PATIENT` users get a `patient` row at sign-up, and `DOCTOR` users get a `doctor` row when an admin promotes them.
+- "One prescription per medical record" is enforced in the service layer, not by a database constraint.
+- Appointment and prescription statuses are stored as strings (`@Enumerated(EnumType.STRING)`).
+
+### Appointment lifecycle
+
+This is the intended flow implied by the status values. Today the API supports creating, rescheduling and cancelling. The remaining transitions (`CONFIRMED`, `REJECTED`, `CHECKED_IN`, `IN_PROGRESS`, `COMPLETED`, `NO_SHOW`) have no endpoint yet (see [Current status](#current-status-and-known-gaps)).
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: patient books
+    PENDING --> PENDING: rescheduled
+    PENDING --> CONFIRMED: doctor accepts (planned)
+    PENDING --> REJECTED: doctor declines (planned)
+    CONFIRMED --> PENDING: rescheduled
+    CONFIRMED --> CHECKED_IN: patient arrives (planned)
+    CHECKED_IN --> IN_PROGRESS: consultation starts (planned)
+    IN_PROGRESS --> COMPLETED: consultation ends (planned)
+    CONFIRMED --> NO_SHOW: patient absent (planned)
+    PENDING --> CANCELLED: cancelled
+    CONFIRMED --> CANCELLED: cancelled
+    REJECTED --> [*]
+    CANCELLED --> [*]
+    COMPLETED --> [*]
+    NO_SHOW --> [*]
+```
+
+`REJECTED`, `CANCELLED`, `COMPLETED` and `NO_SHOW` are final: the appointment can no longer be updated or cancelled. Any non-final appointment can be cancelled.
+
+### Booking validation flow
+
+What happens on `POST /appointments`, in the order the checks run:
+
+```mermaid
+flowchart TD
+    A["POST /appointments"] --> B{"Patient profile and<br/>doctor exist?"}
+    B -- no --> E1["404 Not Found"]
+    B -- yes --> C{"Start before end<br/>and in the future?"}
+    C -- no --> E2["400 Bad Request"]
+    C -- yes --> D{"Starts and ends<br/>on the same day?"}
+    D -- no --> E2
+    D -- yes --> F{"Inside an active<br/>schedule block?"}
+    F -- no --> E3["409 Doctor does not work at this time"]
+    F -- yes --> G{"Overlaps doctor<br/>time off?"}
+    G -- yes --> E4["409 Doctor is on time off"]
+    G -- no --> H{"Doctor free in<br/>this period?"}
+    H -- no --> E5["409 Doctor already booked"]
+    H -- yes --> I{"Patient free in<br/>this period?"}
+    I -- no --> E6["409 Patient already booked"]
+    I -- yes --> OK["Saved as PENDING<br/>201 Created"]
+```
+
 ## Quick walkthrough
 
 ```bash
@@ -329,7 +554,7 @@ ClinicManagementSystem/
         └── dtos/                 # Request and response records
 ```
 
-Domain model: `User` has one `Patient` or one `Doctor` profile. A `Doctor` belongs to a `Department` and has many `DoctorSchedule` and `DoctorTimeOff` entries. An `Appointment` links a patient and a doctor, has at most one `MedicalRecord`, and a medical record has at most one `Prescription` with many `PrescriptionItem`s.
+See [Architecture and data model](#architecture-and-data-model) for the entity relationships.
 
 ## Current status and known gaps
 
